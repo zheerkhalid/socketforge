@@ -144,10 +144,16 @@ fn main() {
     write_ico(&ico, &[16, 20, 24, 32, 40, 48, 64, 256]);
     let png = render_icon(256);
     fs::write(out.join("icon-256.png"), &png).expect("write png");
-    let docs_png = PathBuf::from("docs/assets/socketforge-icon.png");
-    if fs::read(&docs_png).ok().as_deref() != Some(&png[..]) {
-        let _ = fs::create_dir_all("docs/assets");
-        let _ = fs::write(&docs_png, &png);
+    // The build writes only under OUT_DIR. The committed docs/assets/socketforge-icon.png
+    // (used by the README and app stores) is refreshed only on request: after changing the
+    // icon, build once with FORGE_WRITE_DOCS_ICON=1 set and commit the new PNG.
+    println!("cargo:rerun-if-env-changed=FORGE_WRITE_DOCS_ICON");
+    if env::var_os("FORGE_WRITE_DOCS_ICON").is_some() {
+        let docs_png = PathBuf::from("docs/assets/socketforge-icon.png");
+        if fs::read(&docs_png).ok().as_deref() != Some(&png[..]) {
+            let _ = fs::create_dir_all("docs/assets");
+            let _ = fs::write(&docs_png, &png);
+        }
     }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
