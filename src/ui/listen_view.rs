@@ -273,6 +273,7 @@ impl App {
         self.tab = super::app::Tab::Listening;
         self.sh.search.clear();
         self.listen.filter = ListenerFilter::default();
+        self.listen.favourites_only = false;
         self.listen.collapsed.clear();
         self.listen.selected = Some(key);
         self.listen.scroll_to_selected = true;
@@ -521,6 +522,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     if widgets::ghost_button(ui, "Reset filters").clicked() {
                         self.listen.filter = ListenerFilter::default();
+                        self.listen.favourites_only = false;
                     }
                 });
             }

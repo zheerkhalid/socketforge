@@ -480,7 +480,16 @@ impl HostsDoc {
 
     /// Replaces the content with edited raw text, keeping the encoding.
     pub fn set_text(&mut self, text: &str) {
+        // The text box adds plain line feeds; a file that had none keeps its own endings.
+        let had_lf = self.lines.iter().any(|l| l.eol == Some(Eol::Lf));
         self.lines = HostsDoc::parse_as(text, self.encoding).lines;
+        if !had_lf {
+            for l in &mut self.lines {
+                if l.eol.is_some() {
+                    l.eol = Some(Eol::CrLf);
+                }
+            }
+        }
     }
 
     /// The line ending most lines use (CRLF for an empty file: this is Windows).
@@ -621,6 +630,11 @@ impl HostsDoc {
             .into_iter()
             .filter(|&l| self.set_enabled(l, on))
             .count()
+    }
+
+    /// Switches the entries on these lines.
+    pub fn set_lines_enabled(&mut self, lines: &[usize], on: bool) -> usize {
+        lines.iter().filter(|&&l| self.set_enabled(l, on)).count()
     }
 
     /// Replaces an entry; the line is rewritten in SocketForge's format.
@@ -984,11 +998,12 @@ impl HostsDoc {
             .iter()
             .position(|l| profile_marker(&l.raw, PROFILE_END) == Some(name))
             .map(|i| start + i)
-            // A block without its end marker stops at the next block or the end.
+            // Its end marker is gone (someone edited the file): only the entries
+            // directly below belong to the block. What follows is not ours.
             .unwrap_or_else(|| {
                 self.lines[start + 1..]
                     .iter()
-                    .position(|l| profile_marker(&l.raw, PROFILE_BEGIN).is_some())
+                    .position(|l| !matches!(l.kind, LineKind::Entry(_)))
                     .map(|i| start + i)
                     .unwrap_or(self.lines.len() - 1)
             });
@@ -1118,6 +1133,27 @@ pub fn demo_profiles() -> Vec<Profile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_without_its_end_marker_does_not_take_other_lines_along() {
+        let text = "127.0.0.1 a.test\r\n\r\n# >>> SocketForge profile: dev\r\n127.0.0.1 dev.test\r\n\r\n# Mine\r\n10.0.0.1 keep.test\r\n";
+        let mut d = HostsDoc::parse(text);
+        assert!(d.profile_off("dev"));
+        assert_eq!(
+            d.to_text(),
+            "127.0.0.1 a.test\r\n\r\n# Mine\r\n10.0.0.1 keep.test\r\n"
+        );
+    }
+
+    #[test]
+    fn typing_in_the_text_view_keeps_windows_line_endings() {
+        let mut d = HostsDoc::parse("127.0.0.1 a.test\r\n");
+        d.set_text("127.0.0.1 a.test\r\n127.0.0.1 b.test\n");
+        assert_eq!(d.to_text(), "127.0.0.1 a.test\r\n127.0.0.1 b.test\r\n");
+        let mut d = HostsDoc::parse("127.0.0.1 a.test\n");
+        d.set_text("127.0.0.1 a.test\n127.0.0.1 b.test\n");
+        assert!(!d.to_text().contains('\r'));
+    }
 
     const SAMPLE: &str = "# Copyright (c) 1993-2009 Microsoft Corp.\r\n\
 #\r\n\

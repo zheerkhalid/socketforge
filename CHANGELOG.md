@@ -3,6 +3,21 @@
 All notable changes to SocketForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-23
+
+### Fixed
+
+- **Exit** in the notification-area menu did nothing while the window was hidden. It closes SocketForge now, and the number of ports in the icon's tooltip stays up to date.
+- **History** is written while the window is hidden. Before, nothing was recorded until the window was opened again, and it was lost when Windows shut down first.
+- "Restart as administrator" with "close to the notification area" on left the old window running next to the new one.
+- A damaged settings, notes or hosts-profiles file was silently replaced by an empty one at the next save. It is kept as `.damaged` now, and SocketForge says so. These files, and hosts backups, are written completely before they replace the old ones.
+- When Windows could not deliver one of the port tables for a moment, every port in it was reported as closed and then as new.
+- **End process** checks that the process number still belongs to the program you were shown, so another program that got the same number is never ended.
+- **Hosts editor:** switching off a profile whose end marker had been removed deleted the lines after it. "All on" and "All off" for a group change only the entries you see when you search or filter. Changes made while a save waits for the administrator prompt are kept. Lines added in the text view get the same line endings as the rest of the file.
+- "Reset filters" on the Listening page also switches off the favourites filter.
+- **Serve a folder:** Stop ends running downloads too. An `index.html` that is a link to a file outside the folder is refused. A file that grows while it is sent no longer breaks the answer.
+- **Forward a local port:** a connection whose receiver paused for more than 30 seconds was dropped.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed

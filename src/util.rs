@@ -102,6 +102,85 @@ pub fn fmt_age(seconds: i64) -> String {
     }
 }
 
+/// Writes a file so that a crash or a full disk leaves the old one intact.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// What a JSON file held, and what went wrong with it.
+pub struct LoadedJson<T> {
+    pub value: Option<T>,
+    /// Something the user should know; `None` when all is well or the file is missing.
+    pub problem: Option<String>,
+    /// The file is still there but could not be read: do not save over it.
+    pub keep_file: bool,
+}
+
+/// Reads a JSON file. A damaged one is renamed to `<name>.damaged`, so that
+/// the next save cannot destroy what is in it.
+pub fn load_json<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    what: &str,
+) -> LoadedJson<T> {
+    let bad = |problem: String, keep_file| LoadedJson {
+        value: None,
+        problem: Some(problem),
+        keep_file,
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedJson {
+                value: None,
+                problem: None,
+                keep_file: false,
+            }
+        }
+        Err(e) => {
+            return bad(
+                format!("The {what} could not be read ({e}). Changes are not saved until SocketForge is started again."),
+                true,
+            )
+        }
+    };
+    let text = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    if let Ok(value) = serde_json::from_slice(text) {
+        return LoadedJson {
+            value: Some(value),
+            problem: None,
+            keep_file: false,
+        };
+    }
+    for n in 1..1000 {
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(if n == 1 {
+            ".damaged".to_string()
+        } else {
+            format!(".damaged-{n}")
+        });
+        let aside = std::path::PathBuf::from(aside);
+        if !aside.exists() && std::fs::rename(path, &aside).is_ok() {
+            let name = aside.file_name().unwrap_or_default().to_string_lossy();
+            return bad(
+                format!("The {what} could not be read. The damaged file was kept as {name}."),
+                false,
+            );
+        }
+    }
+    bad(
+        format!("The {what} could not be read. Changes are not saved."),
+        true,
+    )
+}
+
 /// Quotes a CSV field when needed (RFC 4180).
 pub fn csv_field(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {

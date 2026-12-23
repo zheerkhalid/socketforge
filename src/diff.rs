@@ -246,6 +246,83 @@ pub fn alerts(
     out
 }
 
+fn read_events(path: &Path) -> VecDeque<HistoryEvent> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// The history on disk. The refresh thread writes to it directly, so that
+/// events are kept even when the window stays hidden until Windows shuts down.
+pub struct HistoryFile {
+    path: PathBuf,
+    /// Lines in the file, once counted.
+    lines: Option<usize>,
+}
+
+impl HistoryFile {
+    pub fn new(path: PathBuf) -> HistoryFile {
+        HistoryFile { path, lines: None }
+    }
+
+    /// The file inside the app's data folder.
+    pub fn in_dir(dir: &Path) -> HistoryFile {
+        HistoryFile::new(dir.join("history.jsonl"))
+    }
+
+    /// Appends events. When the file has grown to twice the capacity, only the
+    /// newest `capacity` events are kept.
+    pub fn append(&mut self, new: &[HistoryEvent], capacity: usize) {
+        use std::io::Write;
+        if new.is_empty() {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut text = String::new();
+        for e in new {
+            if let Ok(line) = serde_json::to_string(e) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        // "Clear" removes the file: count afresh then.
+        let lines = match self.lines {
+            Some(n) if self.path.exists() => n,
+            _ => std::fs::read(&self.path)
+                .map(|t| t.iter().filter(|b| **b == b'\n').count())
+                .unwrap_or(0),
+        };
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        self.lines = written.is_ok().then_some(lines + new.len());
+        if lines + new.len() > capacity.max(1) * 2 {
+            self.trim(capacity.max(1));
+        }
+    }
+
+    fn trim(&mut self, capacity: usize) {
+        let events = read_events(&self.path);
+        let skip = events.len().saturating_sub(capacity);
+        let mut text = String::new();
+        for e in events.iter().skip(skip) {
+            if let Ok(line) = serde_json::to_string(e) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        if crate::util::write_atomic(&self.path, text.as_bytes()).is_ok() {
+            self.lines = Some(events.len() - skip);
+        }
+    }
+}
+
 /// The history: newest last, bounded, stored as JSON lines.
 pub struct History {
     pub events: VecDeque<HistoryEvent>,
@@ -266,11 +343,7 @@ impl History {
     /// Loads `history.jsonl` from `dir` (missing or damaged lines are skipped).
     pub fn load(dir: &Path, capacity: usize) -> History {
         let path = dir.join("history.jsonl");
-        let mut events: VecDeque<HistoryEvent> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
+        let mut events: VecDeque<HistoryEvent> = read_events(&path);
         let capacity = capacity.max(1);
         while events.len() > capacity {
             events.pop_front();
@@ -282,55 +355,21 @@ impl History {
         }
     }
 
-    /// Adds events and appends them to the file. Rewrites the file when it
-    /// has grown to twice the capacity.
-    pub fn push(&mut self, new: &[HistoryEvent]) {
-        if new.is_empty() {
-            return;
-        }
+    /// Adds events that are already in the file (see [`HistoryFile`]).
+    pub fn remember(&mut self, new: &[HistoryEvent]) {
         self.events.extend(new.iter().cloned());
-        let mut trimmed = false;
         while self.events.len() > self.capacity {
             self.events.pop_front();
-            trimmed = true;
-        }
-        let Some(path) = &self.path else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let lines_on_disk = std::fs::read_to_string(path)
-            .map(|t| t.lines().count())
-            .unwrap_or(0);
-        if trimmed && lines_on_disk + new.len() > self.capacity * 2 {
-            let _ = self.rewrite();
-        } else {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                for e in new {
-                    if let Ok(line) = serde_json::to_string(e) {
-                        let _ = writeln!(f, "{line}");
-                    }
-                }
-            }
         }
     }
 
-    fn rewrite(&self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let mut text = String::new();
-        for e in &self.events {
-            if let Ok(line) = serde_json::to_string(e) {
-                text.push_str(&line);
-                text.push('\n');
-            }
+    /// Adds events and appends them to the file. Rewrites the file when it
+    /// has grown to twice the capacity.
+    pub fn push(&mut self, new: &[HistoryEvent]) {
+        self.remember(new);
+        if let Some(path) = &self.path {
+            HistoryFile::new(path.clone()).append(new, self.capacity);
         }
-        std::fs::write(path, text)
     }
 
     pub fn clear(&mut self) {
@@ -345,6 +384,35 @@ impl History {
 mod tests {
     use super::*;
     use crate::model::ProcInfo;
+
+    #[test]
+    fn history_file_survives_bad_bytes_and_stays_bounded() {
+        let dir = std::env::temp_dir().join(format!("socketforge-histfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let events = listener_events(
+            &snap(1, &[]),
+            &snap(2, &[(Proto::Tcp, "127.0.0.1", 3000, 10)]),
+            &[],
+        );
+        assert_eq!(events.len(), 1);
+        let mut file = HistoryFile::in_dir(&dir);
+        file.append(&events, 5);
+        let path = dir.join("history.jsonl");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\xff\xfe broken\n");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read_events(&path).len(), 1);
+        for _ in 0..30 {
+            file.append(&events, 5);
+            let lines = std::fs::read(&path).unwrap();
+            assert!(lines.iter().filter(|b| **b == b'\n').count() <= 11);
+        }
+        // Cleared from the window while the thread goes on writing.
+        std::fs::remove_file(&path).unwrap();
+        file.append(&events, 5);
+        assert_eq!(read_events(&path).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn key_diff() {

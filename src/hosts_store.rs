@@ -180,7 +180,8 @@ pub fn backup_now(paths: &HostsPaths) -> Result<Option<PathBuf>, String> {
         target = paths.backups.join(format!("hosts-{stamp}-{n}.bak"));
         n += 1;
     }
-    std::fs::write(&target, &current).map_err(|e| format!("Could not write the backup: {e}"))?;
+    crate::util::write_atomic(&target, &current)
+        .map_err(|e| format!("Could not write the backup: {e}"))?;
     Ok(Some(target))
 }
 
@@ -606,10 +607,12 @@ pub fn dns_cache() -> Result<Vec<DnsCacheEntry>, String> {
 
 /// Saved profiles; a missing or damaged file is an empty list.
 pub fn load_profiles(paths: &HostsPaths) -> Vec<Profile> {
-    std::fs::read_to_string(&paths.profiles)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    load_profiles_checked(paths).value.unwrap_or_default()
+}
+
+/// Saved profiles, and what was wrong with the file.
+pub fn load_profiles_checked(paths: &HostsPaths) -> crate::util::LoadedJson<Vec<Profile>> {
+    crate::util::load_json(&paths.profiles, "profiles file")
 }
 
 pub fn save_profiles(paths: &HostsPaths, profiles: &[Profile]) -> Result<(), String> {
@@ -617,7 +620,8 @@ pub fn save_profiles(paths: &HostsPaths, profiles: &[Profile]) -> Result<(), Str
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the profiles: {e}"))?;
     }
     let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
-    std::fs::write(&paths.profiles, json).map_err(|e| format!("Could not save the profiles: {e}"))
+    crate::util::write_atomic(&paths.profiles, json.as_bytes())
+        .map_err(|e| format!("Could not save the profiles: {e}"))
 }
 
 #[cfg(test)]
@@ -873,6 +877,20 @@ mod tests {
             // that is a message for the user, not a crash.
             Err(e) => assert!(e.contains("DNS")),
         }
+    }
+
+    #[test]
+    fn a_damaged_profiles_file_is_kept() {
+        let (dir, paths) = sandbox("damaged-profiles");
+        std::fs::write(&paths.profiles, "[{\"name\": \"dev\"").unwrap();
+        let loaded = load_profiles_checked(&paths);
+        assert!(loaded.value.is_none() && !loaded.keep_file);
+        assert!(loaded.problem.unwrap().contains(".damaged"));
+        save_profiles(&paths, &[]).unwrap();
+        let mut kept = paths.profiles.clone().into_os_string();
+        kept.push(".damaged");
+        assert!(std::fs::read_to_string(kept).unwrap().contains("dev"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

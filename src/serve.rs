@@ -5,7 +5,7 @@
 //! only. It is a development helper, not a server for the open internet.
 
 use crate::model::now_unix;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ struct Shared {
     log: Mutex<VecDeque<RequestLog>>,
     served: AtomicU64,
     active: AtomicUsize,
+    /// The connections being answered, to end them when the server stops.
+    open: Mutex<HashMap<SocketAddr, TcpStream>>,
     wake: Option<Wake>,
 }
 
@@ -106,6 +108,7 @@ impl FolderServer {
             log: Mutex::new(VecDeque::new()),
             served: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            open: Mutex::default(),
             wake,
         });
         let (stop2, shared2, root2) = (stop.clone(), shared.clone(), root.clone());
@@ -161,6 +164,12 @@ impl FolderServer {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // "Stopped" must mean that nothing is sent any more.
+        if let Ok(mut open) = self.shared.open.lock() {
+            for (_, s) in open.drain() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -183,12 +192,18 @@ fn accept_loop(listener: TcpListener, root: PathBuf, stop: Arc<AtomicBool>, shar
                     continue;
                 }
                 shared.active.fetch_add(1, Ordering::Relaxed);
+                if let (Ok(mut open), Ok(s)) = (shared.open.lock(), stream.try_clone()) {
+                    open.insert(peer, s);
+                }
                 let (root, shared2) = (root.clone(), shared.clone());
                 let spawned =
                     std::thread::Builder::new()
                         .name("serve-conn".into())
                         .spawn(move || {
                             handle(stream, peer, &root, &shared2);
+                            if let Ok(mut open) = shared2.open.lock() {
+                                open.remove(&peer);
+                            }
                             shared2.active.fetch_sub(1, Ordering::Relaxed);
                         });
                 if spawned.is_err() {
@@ -529,9 +544,14 @@ fn respond(stream: &mut TcpStream, root: &Path, method: &str, target: &str) -> (
             let _ = write_head(stream, 301, "text/html; charset=utf-8", 0, &extra);
             return (301, 0);
         }
-        let index = real.join("index.html");
-        if index.is_file() {
-            return send_file(stream, &index, head_only);
+        // The same rule for a link named index.html.
+        if let Ok(index) = real.join("index.html").canonicalize() {
+            if !index.starts_with(root) {
+                return fail(stream, 403, "That path is outside the served folder.");
+            }
+            if index.is_file() {
+                return send_file(stream, &index, head_only);
+            }
         }
         let shown = percent_decode(url_path).unwrap_or_else(|| url_path.to_string());
         let body = listing_html(&shown, &real);
@@ -554,7 +574,7 @@ fn respond(stream: &mut TcpStream, root: &Path, method: &str, target: &str) -> (
 }
 
 fn send_file(stream: &mut TcpStream, path: &Path, head_only: bool) -> (u16, u64) {
-    let (mut file, length) = match std::fs::File::open(path).and_then(|f| {
+    let (file, length) = match std::fs::File::open(path).and_then(|f| {
         let len = f.metadata()?.len();
         Ok((f, len))
     }) {
@@ -567,7 +587,7 @@ fn send_file(stream: &mut TcpStream, path: &Path, head_only: bool) -> (u16, u64)
     if write_head(stream, 200, content_type(path), length, "").is_err() || head_only {
         return (200, 0);
     }
-    let sent = std::io::copy(&mut file, stream).unwrap_or(0);
+    let sent = std::io::copy(&mut file.take(length), stream).unwrap_or(0);
     (200, sent)
 }
 
@@ -714,6 +734,58 @@ mod tests {
             );
         }
         drop(server);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_index_page_that_links_out_of_the_folder_is_refused() {
+        let dir = temp_site("index-link");
+        let link = dir.join("site").join("sub dir").join("index.html");
+        // Links need developer mode or administrator rights on Windows.
+        if std::os::windows::fs::symlink_file(dir.join("secret.txt"), &link).is_err() {
+            eprintln!("skipped: this account may not create links");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let server = FolderServer::start(&dir.join("site"), 0, false, None).unwrap();
+        let (status, _, body) = get(server.addr.port(), "/sub%20dir/");
+        assert_eq!(status, 403);
+        assert_ne!(body, b"secret");
+        drop(server);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_ends_a_running_download() {
+        let dir = temp_site("stop");
+        let size = 256 * 1024 * 1024;
+        std::fs::File::create(dir.join("site").join("big.bin"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let mut server = FolderServer::start(&dir.join("site"), 0, false, None).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", server.addr.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(b"GET /big.bin HTTP/1.1\r\n\r\n").unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        assert!(s.read(&mut buf).unwrap() > 0);
+        server.stop();
+        let mut got = 0u64;
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            got += n as u64;
+        }
+        assert!(got < size / 2, "{got} bytes came after Stop");
+        drop(s);
+        // The thread that was sending lets go of the file.
+        for _ in 0..100 {
+            if server.shared.active.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -109,18 +109,22 @@ pub fn app_dir() -> PathBuf {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        Settings::load_checked(dir).0
+    }
+
+    /// The settings, a message when the file was damaged or unreadable, and
+    /// whether it must not be saved over.
+    pub fn load_checked(dir: &Path) -> (Settings, Option<String>, bool) {
+        let l = crate::util::load_json::<Settings>(&dir.join("settings.json"), "settings file");
+        let mut s = l.value.unwrap_or_default();
         s.sanitize();
-        s
+        (s, l.problem, l.keep_file)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not save settings: {e}"))?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
+        crate::util::write_atomic(&dir.join("settings.json"), json.as_bytes())
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
@@ -185,6 +189,33 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_file_is_kept_and_reported() {
+        let dir = std::env::temp_dir().join(format!("socketforge-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No file yet: nothing to report.
+        let (_, problem, keep) = Settings::load_checked(&dir);
+        assert!(problem.is_none() && !keep);
+        for (text, kept) in [
+            ("{\"port_notes\": {\"TCP 1", "settings.json.damaged"),
+            ("again", "settings.json.damaged-2"),
+        ] {
+            std::fs::write(dir.join("settings.json"), text).unwrap();
+            let (_, problem, keep) = Settings::load_checked(&dir);
+            assert!(problem.unwrap().contains(kept) && !keep);
+            Settings::default().save(&dir).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), text);
+        }
+        assert!(!dir.join("settings.json.tmp").exists());
+        // Unreadable (here: a folder in its place): must not be saved over.
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        std::fs::create_dir(dir.join("settings.json")).unwrap();
+        let (_, problem, keep) = Settings::load_checked(&dir);
+        assert!(problem.is_some() && keep);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn notes_and_favourites() {

@@ -10,6 +10,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{RedrawWindow, HRGN, RDW_INTERNALPAINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
@@ -93,6 +94,23 @@ pub fn show_window(raw: isize) {
                 let _ = ShowWindow(hwnd(raw), SW_SHOW);
             }
             let _ = SetForegroundWindow(hwnd(raw));
+        }
+    }
+}
+
+/// Shows a hidden window without activating it. Windows sends no paint
+/// messages to a hidden window, and without those the user interface does not
+/// run: it would never see that it was asked to exit.
+pub fn show_window_quietly(raw: isize) {
+    if raw != 0 {
+        // SAFETY: as above.
+        unsafe {
+            if !IsWindowVisible(hwnd(raw)).as_bool() {
+                let _ = ShowWindow(hwnd(raw), SW_SHOWNA);
+            }
+            // Ask for the paint ourselves: repaints that were asked for while
+            // the window was hidden are lost, and the toolkit does not repeat them.
+            let _ = RedrawWindow(hwnd(raw), None, HRGN::default(), RDW_INTERNALPAINT);
         }
     }
 }
@@ -211,17 +229,6 @@ fn main_window() -> isize {
     with_state(|s| s.main_window).unwrap_or(0)
 }
 
-/// A hidden window does not run its event loop: nudge it with a harmless message.
-fn wake_main() {
-    let main = main_window();
-    if main != 0 {
-        // SAFETY: posting to a window of this process; a stale handle just fails.
-        unsafe {
-            let _ = PostMessageW(hwnd(main), WM_NULL, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
 fn show_main() {
     show_window(main_window());
     emit(TrayEvent::Show);
@@ -251,7 +258,7 @@ unsafe fn tray_menu(window: HWND) {
         MENU_EXIT => {
             // The main window must be awake to process the exit.
             emit(TrayEvent::Exit);
-            wake_main();
+            show_window_quietly(main_window());
         }
         _ => {}
     }

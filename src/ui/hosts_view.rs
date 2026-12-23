@@ -211,6 +211,8 @@ struct SaveJob {
     options: SaveOptions,
     /// "Saved" or "Restored": the word for the toast.
     done_word: &'static str,
+    /// The editor's state when the save began, to notice edits made since.
+    version: u64,
 }
 
 pub struct HostsView {
@@ -225,6 +227,10 @@ pub struct HostsView {
     sub: Sub,
     show: Show,
     profiles: Vec<Profile>,
+    /// Why the profiles file could not be read; shown once.
+    profiles_problem: Option<String>,
+    /// The profiles file is there but unreadable: do not save over it.
+    profiles_keep: bool,
     backups: Vec<Backup>,
     collapsed: HashSet<String>,
     dialog: Option<Dialog>,
@@ -342,6 +348,8 @@ impl HostsView {
             sub: Sub::Entries,
             show: Show::All,
             profiles: Vec::new(),
+            profiles_problem: None,
+            profiles_keep: false,
             backups: Vec::new(),
             collapsed: HashSet::new(),
             dialog: None,
@@ -498,7 +506,12 @@ impl HostsView {
                 self.load_error = Some(e);
             }
         }
-        self.profiles = hosts_store::load_profiles(&self.paths);
+        let profiles = hosts_store::load_profiles_checked(&self.paths);
+        self.profiles = profiles.value.unwrap_or_default();
+        self.profiles_keep = profiles.keep_file;
+        if profiles.problem.is_some() {
+            self.profiles_problem = profiles.problem;
+        }
         self.backups = hosts_store::list_backups(&self.paths);
         self.changed();
     }
@@ -720,6 +733,7 @@ impl HostsView {
             doc,
             options,
             done_word,
+            version: self.version,
         });
     }
 
@@ -731,7 +745,14 @@ impl HostsView {
         let job = self.saving.take().expect("job");
         match result {
             Ok(outcome) => {
+                let edited = (self.version != job.version).then(|| self.doc.clone());
                 self.reload_from_disk();
+                if let Some(doc) = edited {
+                    // Edited while the administrator prompt was open: keep that
+                    // as unsaved changes on top of what was just written.
+                    self.doc = doc;
+                    self.changed();
+                }
                 let mut text = if outcome.unchanged {
                     "The hosts file already had this content.".to_string()
                 } else {
@@ -1130,7 +1151,16 @@ impl HostsView {
                     self.changed();
                 }
                 Act::GroupToggle(group, on) => {
-                    self.doc.set_group_enabled(&group, on);
+                    // Only what is shown: a search or a filter must not
+                    // switch entries that are out of sight.
+                    let needle = sh.search.trim().to_lowercase();
+                    let lines: Vec<usize> = self
+                        .rows
+                        .iter()
+                        .filter(|r| r.group == group && self.row_matches(r, &needle))
+                        .map(|r| r.line)
+                        .collect();
+                    self.doc.set_lines_enabled(&lines, on);
                     self.changed();
                 }
                 Act::Collapse(group) => {
@@ -1755,6 +1785,14 @@ impl HostsView {
         if self.demo {
             return;
         }
+        if self.profiles_keep {
+            sh.toast(
+                "The profiles file could not be read earlier, so it is not saved over. Reload \
+                 from disk (More menu) to try again.",
+                true,
+            );
+            return;
+        }
         if let Err(e) = hosts_store::save_profiles(&self.paths, &self.profiles) {
             sh.toast(e, true);
         }
@@ -2207,6 +2245,9 @@ impl HostsView {
     /// Modal dialogs of the hosts view; called every frame after the panels.
     pub fn dialogs(&mut self, ctx: &egui::Context, sh: &mut Shared) {
         self.poll_save(sh);
+        if let Some(e) = self.profiles_problem.take() {
+            sh.toast(e, true);
+        }
         if self.saving.is_some() {
             // The UAC prompt may be open: keep polling for the result.
             ctx.request_repaint_after(std::time::Duration::from_millis(200));

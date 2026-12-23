@@ -26,6 +26,8 @@ pub enum Dialog {
     None,
     EndProcess {
         pid: u32,
+        /// When it started: tells it from a later process with the same number.
+        started: Option<i64>,
         name: String,
         /// Everything this process is serving.
         ports: Vec<String>,
@@ -154,6 +156,7 @@ impl App {
     pub(super) fn ask_end_process(&mut self, row: &ListenerRow) {
         self.dialog = Dialog::EndProcess {
             pid: row.listener.pid,
+            started: row.proc.started,
             name: row.proc.display_name(),
             ports: view::other_ports_of(&self.rows, row.listener.pid),
             system: row.proc.is_system,
@@ -605,6 +608,7 @@ impl App {
                 name,
                 ports,
                 system,
+                ..
             } => {
                 let dismissed = widgets::modal(ctx, "end-process", 460.0, |ui| {
                     widgets::modal_title(ui, &format!("End {name}?"));
@@ -812,10 +816,13 @@ impl App {
         }
         if confirm {
             match std::mem::replace(&mut self.dialog, Dialog::None) {
-                Dialog::EndProcess { pid, name, .. } => {
+                Dialog::EndProcess {
+                    pid, started, name, ..
+                } => {
                     if !self.demo_blocked() {
                         worker::spawn_action(ctx, &self.notices, move || {
-                            actions::end_process(pid).map(|()| format!("Ended {name} (PID {pid})."))
+                            actions::end_process(pid, started)
+                                .map(|()| format!("Ended {name} (PID {pid})."))
                         });
                     }
                 }

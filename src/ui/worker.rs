@@ -31,6 +31,8 @@ pub struct WorkerConfig {
     pub watched: Vec<u16>,
     pub alert_new_listeners: bool,
     pub alert_watched: bool,
+    pub record_history: bool,
+    pub history_limit: usize,
 }
 
 impl WorkerConfig {
@@ -41,6 +43,8 @@ impl WorkerConfig {
             watched: s.watched_ports.clone(),
             alert_new_listeners: s.alert_new_listeners,
             alert_watched: s.alert_watched,
+            record_history: s.record_history,
+            history_limit: s.history_limit,
         }
     }
 
@@ -88,6 +92,11 @@ pub fn changes(
     let Some(prev) = prev else {
         return (Vec::new(), Vec::new());
     };
+    // With a table missing, every listener in it would seem to have closed,
+    // and to open again a moment later.
+    if !new.errors.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let events = diff::listener_events(prev, new, &config.watched);
     let mut alerts = diff::alerts(&events, config.alert_new_listeners, config.alert_watched);
     // Watched ports first; a burst of new listeners must not bury the screen.
@@ -115,7 +124,12 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(ctx: &egui::Context, config: WorkerConfig) -> Worker {
+    /// Starts the threads. Recorded events are written to `history`.
+    pub fn start(
+        ctx: &egui::Context,
+        config: WorkerConfig,
+        mut history: diff::HistoryFile,
+    ) -> Worker {
         let state = Arc::new(Mutex::new(State {
             config,
             inbox: Inbox::default(),
@@ -133,15 +147,26 @@ impl Worker {
                 let mut prev: Option<SocketSnapshot> = None;
                 loop {
                     let snap = collect::sockets(&mut cache);
-                    let wait = {
+                    let complete = snap.errors.is_empty();
+                    let (wait, record) = {
                         let Ok(mut s) = st.lock() else { break };
                         let (events, alerts) = changes(prev.as_ref(), &snap, &s.config);
+                        let record = (s.config.record_history && !events.is_empty())
+                            .then(|| (events.clone(), s.config.history_limit));
                         if let Some(tray) = &s.tray {
+                            // From here, as the window does not run while it is hidden.
+                            tray.set_tooltip(&format!(
+                                "SocketForge: {} listening, {} connections",
+                                snap.listeners.len(),
+                                snap.connections.len()
+                            ));
                             for a in &alerts {
                                 tray.notify(&a.title, &a.text, a.watched);
                             }
                         }
-                        s.inbox.events.extend(events);
+                        if s.config.record_history {
+                            s.inbox.events.extend(events);
+                        }
                         if s.inbox.events.len() > MAX_PENDING_EVENTS {
                             let extra = s.inbox.events.len() - MAX_PENDING_EVENTS;
                             s.inbox.events.drain(..extra);
@@ -152,9 +177,14 @@ impl Worker {
                             s.inbox.alerts.drain(..extra);
                         }
                         s.inbox.snapshot = Some(snap.clone());
-                        s.config.wait()
+                        (s.config.wait(), record)
                     };
-                    prev = Some(snap);
+                    if let Some((events, limit)) = record {
+                        history.append(&events, limit);
+                    }
+                    if complete {
+                        prev = Some(snap);
+                    }
                     cx.request_repaint();
                     // Wait for the next tick or an explicit command.
                     let mut wait = wait;
@@ -346,6 +376,8 @@ mod tests {
             watched: vec![3000],
             alert_new_listeners: true,
             alert_watched: true,
+            record_history: true,
+            history_limit: 100,
         }
     }
 
@@ -401,6 +433,15 @@ mod tests {
         let (events, alerts) = changes(Some(&snap(&[8080])), &snap(&[3000]), &quiet);
         assert_eq!(events.len(), 2);
         assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn a_table_that_could_not_be_read_is_not_a_change() {
+        let before = snap(&[3000, 8080]);
+        let mut broken = snap(&[]);
+        broken.errors.push("TCP table: busy".into());
+        let (events, alerts) = changes(Some(&before), &broken, &config());
+        assert!(events.is_empty() && alerts.is_empty());
     }
 
     #[test]

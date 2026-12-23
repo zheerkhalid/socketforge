@@ -424,7 +424,7 @@ fn step_child(log: &mut Vec<String>, cache: &mut ProcCache, args: &[String]) -> 
         "helper: listener on 127.0.0.1:{port} found by its PID, Opened event seen"
     ));
 
-    actions::end_process(child_pid).map_err(|e| format!("end_process failed: {e}"))?;
+    actions::end_process(child_pid, None).map_err(|e| format!("end_process failed: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let gone = loop {
         let snap = collect::sockets(cache);
@@ -605,15 +605,15 @@ fn step_actions(log: &mut Vec<String>) -> Step {
         "a documentation address is seen as local",
     )?;
     ensure(
-        actions::end_process(0).is_err(),
+        actions::end_process(0, None).is_err(),
         "end_process accepted PID 0",
     )?;
     ensure(
-        actions::end_process(4).is_err(),
+        actions::end_process(4, None).is_err(),
         "end_process accepted PID 4",
     )?;
     ensure(
-        actions::end_process(std::process::id()).is_err(),
+        actions::end_process(std::process::id(), None).is_err(),
         "end_process accepted SocketForge itself",
     )?;
     let icon = std::env::current_exe()

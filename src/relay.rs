@@ -299,7 +299,9 @@ const POLL: Duration = Duration::from_millis(250);
 /// that is already waiting.
 fn copy(from: &mut TcpStream, to: &mut TcpStream, counter: &AtomicU64, ended: [&AtomicBool; 2]) {
     let _ = from.set_read_timeout(Some(POLL));
-    let _ = to.set_write_timeout(Some(Duration::from_secs(30)));
+    // A receiver may pause for a while (a paused download); stopping the
+    // forward shuts the sockets down, which ends a waiting write.
+    let _ = to.set_write_timeout(Some(Duration::from_secs(600)));
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         match from.read(&mut buf) {

@@ -148,6 +148,8 @@ pub struct App {
     tray_rx: Receiver<TrayEvent>,
     hwnd: isize,
     exiting: bool,
+    /// The settings file could not be read: leave it alone.
+    keep_settings: bool,
 }
 
 /// Starts the window.
@@ -183,10 +185,10 @@ impl App {
         } else {
             settings::app_dir()
         };
-        let mut settings = if options.demo {
-            Settings::default()
+        let (mut settings, settings_problem, keep_settings) = if options.demo {
+            (Settings::default(), None, false)
         } else {
-            Settings::load(&app_dir)
+            Settings::load_checked(&app_dir)
         };
         if options.light {
             settings.theme = crate::settings::ThemeChoice::Light;
@@ -219,8 +221,13 @@ impl App {
         } else {
             History::load(&app_dir, sh.settings.history_limit)
         };
-        let worker =
-            (!options.demo).then(|| Worker::start(ctx, WorkerConfig::from_settings(&sh.settings)));
+        let worker = (!options.demo).then(|| {
+            Worker::start(
+                ctx,
+                WorkerConfig::from_settings(&sh.settings),
+                crate::diff::HistoryFile::in_dir(&app_dir),
+            )
+        });
         let (tray_tx, tray_rx) = channel();
         let mut app = App {
             hosts: HostsView::new(options.demo, &app_dir),
@@ -266,7 +273,11 @@ impl App {
             tray_rx,
             hwnd: 0,
             exiting: false,
+            keep_settings,
         };
+        if let Some(e) = settings_problem {
+            app.sh.toast(e, true);
+        }
         if options.demo {
             app.load_demo();
         }
@@ -389,9 +400,10 @@ impl App {
             if changed {
                 self.rebuild_rows(now);
             }
-            if self.sh.settings.record_history && !inbox.events.is_empty() {
+            if !inbox.events.is_empty() {
+                // The refresh thread has written them to the file.
                 self.history.capacity = self.sh.settings.history_limit.max(1);
-                self.history.push(&inbox.events);
+                self.history.remember(&inbox.events);
             }
             for alert in inbox.alerts {
                 self.sh
@@ -875,9 +887,9 @@ impl App {
                                     );
                                 } else {
                                     match actions::restart_as_admin() {
-                                        Ok(()) => {
-                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-                                        }
+                                        // Really close, also when closing normally
+                                        // hides to the notification area.
+                                        Ok(()) => self.close_now(ctx),
                                         Err(e) => self.sh.toast(e, true),
                                     }
                                 }
@@ -1117,7 +1129,7 @@ impl App {
             return;
         }
         self.sh.settings_dirty = false;
-        if self.sh.demo {
+        if self.sh.demo || self.keep_settings {
             return;
         }
         self.sh.settings.sanitize();

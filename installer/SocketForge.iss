@@ -1,7 +1,7 @@
 ; SocketForge installer (Inno Setup 6). Installs for the current user; no administrator rights needed.
 
 #ifndef AppVersion
-  #define AppVersion "1.1.1"
+  #define AppVersion "1.1.2"
 #endif
 ; Where cargo put the build (scripts\package.ps1 passes CARGO_TARGET_DIR when it is set).
 #ifndef TargetDir

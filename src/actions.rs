@@ -27,7 +27,7 @@ use windows::Win32::System::Services::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -153,13 +153,30 @@ pub fn end_process_error(code: u32, pid: u32) -> String {
     }
 }
 
-/// Ends a process (TerminateProcess). Refuses PID 0, PID 4 and SocketForge itself.
-pub fn end_process(pid: u32) -> Result<(), String> {
+/// Ends a process (TerminateProcess). Refuses PID 0, PID 4 and SocketForge
+/// itself. `started` is when the process shown to the user began (Unix
+/// seconds): Windows reuses process numbers, and another process that got the
+/// same one since must not be ended.
+pub fn end_process(pid: u32, started: Option<i64>) -> Result<(), String> {
     end_process_guard(pid, std::process::id())?;
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
-            .map_err(|e| end_process_error(win32_code(&e), pid))?;
+        let mut access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        if started.is_some() {
+            access |= PROCESS_QUERY_LIMITED_INFORMATION;
+        }
+        let process =
+            OpenProcess(access, false, pid).map_err(|e| end_process_error(win32_code(&e), pid))?;
         let process = Handle(process);
+        if let Some(started) = started {
+            let now = crate::collect::procs::start_ticks(&process)
+                .and_then(crate::util::filetime_to_unix);
+            if now != Some(started) {
+                return Err(format!(
+                    "Process {pid} is no longer running; another process has its number now. \
+                     Nothing was ended."
+                ));
+            }
+        }
         if let Err(e) = TerminateProcess(process.0, 1) {
             // Access denied here also happens when the process has just ended.
             if WaitForSingleObject(process.0, 0).0 == 0 {
@@ -670,15 +687,37 @@ mod tests {
             assert!(end_process_guard(alias, 500).is_err(), "{alias}");
         }
         // The public function applies the guard before anything else.
-        assert!(end_process(0).unwrap_err().contains("Idle"));
-        assert!(end_process(4).unwrap_err().contains("System"));
-        assert!(end_process(std::process::id())
+        assert!(end_process(0, None).unwrap_err().contains("Idle"));
+        assert!(end_process(4, None).unwrap_err().contains("System"));
+        assert!(end_process(std::process::id(), None)
             .unwrap_err()
             .contains("SocketForge"));
         // A PID that cannot exist (PIDs are multiples of 4).
-        assert!(end_process(0xFFFF_FFF3)
+        assert!(end_process(0xFFFF_FFF3, None)
             .unwrap_err()
             .contains("no longer running"));
+    }
+
+    #[test]
+    fn a_reused_process_number_is_not_ended() {
+        // A child of this test that waits for its input to close.
+        let mut child = std::process::Command::new(crate::collect::system32("findstr.exe"))
+            .arg("x")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(crate::collect::CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started = crate::collect::procs::ProcCache::default()
+            .resolve(&[pid].into_iter().collect())[&pid]
+            .started;
+        assert!(started.is_some());
+        let e = end_process(pid, started.map(|t| t - 60)).unwrap_err();
+        assert!(e.contains("Nothing was ended"), "{e}");
+        assert!(child.try_wait().unwrap().is_none(), "still running");
+        end_process(pid, started).unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

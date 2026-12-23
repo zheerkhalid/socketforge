@@ -162,7 +162,7 @@ fn open_limited(pid: u32) -> Option<Handle> {
         .map(Handle)
 }
 
-fn start_ticks(process: &Handle) -> Option<i64> {
+pub(crate) fn start_ticks(process: &Handle) -> Option<i64> {
     let mut created = FILETIME::default();
     let (mut exited, mut kernel, mut user) = (created, created, created);
     unsafe {
