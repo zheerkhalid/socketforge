@@ -3,6 +3,13 @@
 All notable changes to SocketForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2026-12-23
+
+### Fixed
+
+- An unknown option prints the full help, not just a hint, and exits with code 2.
+- An option without the command it belongs to, such as `--udp` or `--json` alone, opened the window. It is an error now.
+
 ## [1.1.2] - 2026-12-23
 
 ### Fixed

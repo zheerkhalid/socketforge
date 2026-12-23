@@ -259,6 +259,22 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             path: PathBuf::from(path),
         });
     }
+    // What is left opens the window. An option that belongs to a command that
+    // was not given (`--udp` alone) is a mistake, not a wish for the window.
+    const WINDOW_FLAGS: [&str; 6] = [
+        "--demo",
+        "--light",
+        "--gui",
+        "--view",
+        "--screenshot",
+        "--port",
+    ];
+    if let Some(a) = args
+        .iter()
+        .find(|a| a.starts_with("--") && !WINDOW_FLAGS.contains(&a.as_str()))
+    {
+        return Err(format!("{a} goes with another option."));
+    }
     Ok(Command::Gui {
         demo: has("--demo"),
         screenshot: value("--screenshot")?.map(PathBuf::from),
@@ -710,6 +726,21 @@ mod tests {
                 port: None
             }
         );
+    }
+
+    #[test]
+    fn half_a_command_does_not_open_the_window() {
+        for bad in [
+            &["--udp"][..],
+            &["--json"],
+            &["--count", "3"],
+            &["--block"],
+            &["--exposed", "--demo"],
+            &["--view"],
+            &["--versoin"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

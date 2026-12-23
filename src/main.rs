@@ -10,7 +10,7 @@ fn main() -> eframe::Result<()> {
         Ok(c) => c,
         Err(e) => {
             cli::attach_console();
-            eprintln!("{e}");
+            eprintln!("{e}\n\n{}", cli::USAGE);
             std::process::exit(2);
         }
     };
